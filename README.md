@@ -37,6 +37,103 @@ I tested every mode on the exact same **52 emails and PDFs (`154` searchable sec
 
 ---
 
+## What this benchmark does not prove
+
+I re-measured this on a desktop `AMD Ryzen 9 9950X` (the published run records no hardware)
+and four things came out worse or more complicated than the tables above suggest. I am
+keeping the tables, because every number in them is real, but the labels are generous.
+`.\.venv\Scripts\python.exe -m eval.limitations` regenerates every figure in this section from
+the same corpus and the same index classes, so you can check me instead of trusting me. Here
+is what the numbers do not mean.
+
+**1. `100%` Top-5 on 52 files does not mean the search understands anything.** The whole
+corpus is `78 KB` of text spread over `154` chunks. At that size, plain keyword matching
+already scores `100%` Top-5 *and* `100%` on the vague queries without modelling meaning at
+all. That leaves my two meaning engines with nothing to prove: they can only tie
+(`96.7%`) or lose (`50.0%`). The benchmark cannot separate "understood what I meant" from
+"happened to share words with the file" — which was the entire point of building them.
+
+To measure how much of that `100%` was just a small haystack, I added decoy documents built
+from the *same* sentences, re-mixed so they are never duplicates but always share
+vocabulary, then re-ran the exact `60` queries against the same in-memory keyword index:
+
+| Files in the index | Found in Top 5 | Vague queries (Top 5) | Exact keywords (Top 5) |
+| :--- | :---: | :---: | :---: |
+| `52` *(the table above)* | `100%` | `100%` | `100%` |
+| `3,172` | `90.0%` | `72.5%` | `100%` |
+| `10,452` | `84.2%` | `62.5%` | `100%` |
+
+Only the vague queries collapse. The exact ones never break, because IP addresses, part
+numbers and names really are unique. So the `Vague queries` column above is a `52`-file
+result, and the distance from `100%` down to `62.5%` is precisely the gap my meaning tiers
+are supposed to close — which this benchmark has never been shown doing. (My decoys are
+harsher than a real file collection, since they deliberately reuse the corpus vocabulary.)
+
+**2. Only the in-RAM keyword tier is genuinely sub-millisecond.** `0.25 ms` holds up well —
+the in-memory BM25 path measures `0.10 ms` at `154` chunks and still under `0.5 ms` at
+`30,800`. The SQLite paths do not scale that way:
+
+| | `154` chunks *(published)* | `30,800` chunks *(~`10,400` files)* |
+| :--- | :---: | :---: |
+| In-memory keyword query | `0.25 ms` | `0.40 ms` |
+| SQLite keyword query | `0.78 ms` | `~11 ms` median, `13.5 ms` p95 |
+| Dense vector scan | `0.65 ms` | `~16 ms` median |
+| One SQLite file | `824 KB` | `53.3 MB` |
+| Indexing the whole store | `0.02 s` | `~4 s` |
+
+Timings on this box move by about a third between runs, so read the right-hand column as
+"an order of magnitude worse", not as exact figures; the file sizes and all the recall
+numbers above are deterministic.
+
+Every "typical speed" in my headline table is a `154`-chunk measurement. Treat it as a
+per-query overhead figure, not as the latency you get on your actual Documents folder.
+
+**3. The `824 KB` in my headline table is not a keyword-only database.** `eval/run_eval.py`
+reuses one index object for both rows, so the `SQLite Keyword Search` row reports the size
+of the file that *also* contains the `128`-d float32 vectors. Measured properly, keyword
+only is `304 KB`, and the vectors cost `520 KB` of pages to store `77 KB` of raw floats
+(`sqlite-vec` pads to 4 KB blocks). Two consequences: my "one small database" claim is
+actually *better* than advertised for pure keywords, and the `-39%` shrink in trade-off #4
+compares two vector-bearing indexes (`math f32` → `neural int8`) — it is not a keyword
+index getting smaller.
+
+**4. How the metrics are reported makes several modes look better than they are.**
+
+- **`Typical speed` is a median of a path that skips work `67%` of the time.** My
+  `1.52 ms` neural row is `p50` of the cascaded gate, which only reaches the network on
+  `33.3%` of queries. Same row: `2.65 ms` mean, `6.60 ms` p95. The `1.12 ms` math row is
+  `1.23 ms` mean, `2.21 ms` p95.
+- **A third of the queries are never reported on their own.** The eval set is `20`
+  `vague_semantic`, `20` `exact_lexical` and `20` `hybrid_intent`, but
+  `run_eval.py:136-137` splits on the first two names only, so `hybrid_intent` survives
+  solely inside the aggregate. Measured separately at `10,452` files the three groups land on
+  `100%` exact, `62.5%` vague and `90.0%` hybrid-intent — a `37.5`-point spread that the
+  published table structurally cannot show.
+- **"Zero test overlap" is true for the neural model and false for the math one.**
+  `run_eval.py:448` fits SVD on `train_passages + eval_passages`, so the `6.1 MB` projector has
+  seen the test documents while building its vocabulary and basis. That is normal transductive
+  LSA, but it contradicts the sentence above the headline table. The `1.4M`-weight bi-encoder
+  is clean: it trains only on separate `Enron` offsets and the `DocLayNet` *train* split, and
+  its PPMI init comes from those same training pairs.
+- **The shipped blend is not the winner of my own ablation.** `contracts/rrf_config.json`
+  uses `1.4 : 0.6`, but `1.6 : 0.4` ranks better on both tiers (`0.979` vs `0.963` MRR@10 for
+  math, `0.849` vs `0.813` for neural). I kept the softer blend; it is a tuning choice, not a
+  measured optimum.
+
+**Reproducibility gaps.** `benchmark_summary.json` records no CPU, thread count beyond
+training, or power plan, so latencies here are single-machine numbers on one tiny index — and
+the eval corpus itself is fetched live from HuggingFace, so the *benchmark* needs internet
+even though the *search runtime* does not. Also, `torch` is imported at module scope in
+`models_biencoder.py` but is missing from `pyproject.toml`, so `pip install -e ".[dev]"`
+followed by `import scratch_search` fails unless you install torch by hand first, exactly as
+the install block above does.
+
+If you want a from-scratch hybrid tier that earns its keep, the honest next step is not
+another ablation on `52` files — it is running all `60` queries against a `10,000`-file corpus
+and checking whether keywords plus meaning beats keywords alone. I have not done that yet.
+
+---
+
 ## Where this fits in my 6-part stack
 
 | Part | Project | Job in my standalone Rust desktop app | Status |
